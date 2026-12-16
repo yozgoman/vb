@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en-us">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no"/>
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;background:#000;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+#unity-canvas{display:block;width:100%;height:100%;outline:none;background:#000}
+#ld{position:fixed;inset:0;z-index:10;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#000 url('https://cdn.jsdelivr.net/gh/KULLANICI/REPO@main/Images/background.jpg') center/cover no-repeat;color:#fff;font:14px Arial,sans-serif}
+#logo{max-width:50vw;max-height:30vh}
+#bar{width:300px;max-width:80vw;height:10px;margin-top:18px;background:rgba(0,0,0,.55);border:1px solid rgba(255,255,255,.45)}
+#fill{width:0;height:100%;background:#fff}
+#txt{margin-top:8px;text-shadow:0 1px 2px #000}
+#msg{display:none;position:fixed;inset:0;z-index:20;align-items:center;justify-content:center;flex-direction:column;background:rgba(0,0,0,.85);color:#fff;font:15px Arial,sans-serif;text-align:center}
+#msg button{margin-top:12px;padding:8px 18px;border:0;background:#fff;color:#000;font-weight:bold;cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="unity-canvas" tabindex="-1"></canvas>
+<div id="ld"><img id="logo" src="https://cdn.jsdelivr.net/gh/KULLANICI/REPO@main/Images/logo.gif" alt=""/><div id="bar"><div id="fill"></div></div><div id="txt">Loading 0%</div></div>
+<div id="msg"><div id="msgText"></div><button type="button" onclick="location.reload()">Reload</button></div>
+<script>
+const MAIN_CDN = "https://cdn.jsdelivr.net/gh/KULLANICI/REPO@main/";
+const WASM_CDN = "https://cdn.jsdelivr.net/gh/KULLANICI/REPO-WASM@main/";
+const STREAMING_CDN = "https://cdn.jsdelivr.net/gh/KULLANICI/REPO-STREAMING@main/";
+
+const WASM_PARTS = [
+    WASM_CDN + "Game.wasm.br.part1",
+    WASM_CDN + "Game.wasm.br.part2",
+    WASM_CDN + "Game.wasm.br.part3"
+];
+
+const LOADER_URL = MAIN_CDN + "Build/Game.loader.js";
+const BROTLI_JS = "https://cdn.jsdelivr.net/npm/brotli-dec-wasm@2.3.2/pkg/brotli_dec_wasm.js";
+const EST_WASM = 29.3 * 1048576;
+const AHEAD = 2;
+
+const config = {
+    dataUrl: MAIN_CDN + "Build/Game.data.br",
+    frameworkUrl: MAIN_CDN + "Build/Game.framework.js.br",
+    codeUrl: "",
+    streamingAssetsUrl: STREAMING_CDN + "StreamingAssets",
+    companyName: "M8X Studio",
+    productName: "MM2",
+    productVersion: "mm2-1.3.2",
+    devicePixelRatio: 1,
+    cacheControl: function () { return "no-store"; },
+    showBanner: function () {}
+};
+
+const canvas = document.getElementById("unity-canvas");
+const ld = document.getElementById("ld"), txt = document.getElementById("txt"), fill = document.getElementById("fill");
+const NO_DATA = 'no data', SAVE_KEY = 'mm2_save_v1', STATS_KEY = 'mm2_stats_v1', UID_KEY = 'mm2_uid';
+
+function showMsg(t) { document.getElementById("msgText").textContent = t; document.getElementById("msg").style.display = "flex"; }
+function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+function statsGet() { try { return JSON.parse(lsGet(STATS_KEY) || '{}') || {}; } catch (e) { return {}; } }
+function statsSet(o) { lsSet(STATS_KEY, JSON.stringify(o)); }
+
+(function () {
+    try {
+        const idb = window.indexedDB, open = idb && idb.open.bind(idb);
+        if (open) idb.open = function (name) {
+            if (name === "UnityCache") {
+                const r = {};
+                setTimeout(function () { r.onerror && r.onerror({ target: r }); }, 0);
+                return r;
+            }
+            return open.apply(null, arguments);
+        };
+    } catch (e) {}
+    function quiet(f) { return function () { try { const r = f.apply(this, arguments); if (r && r.catch) r.catch(() => {}); return r; } catch (e) {} }; }
+    if (Element.prototype.requestPointerLock) Element.prototype.requestPointerLock = quiet(Element.prototype.requestPointerLock);
+    if (Element.prototype.requestFullscreen) Element.prototype.requestFullscreen = quiet(Element.prototype.requestFullscreen);
+    window.addEventListener('unhandledrejection', e => {
+        const m = String(e.reason && (e.reason.message || e.reason));
+        if (/database|IndexedDB|pointer ?lock|fullscreen|UnityCache/i.test(m)) { e.preventDefault(); e.stopImmediatePropagation(); }
+    });
+    canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); showMsg('Graphics memory ran out. Close other tabs and reload.'); }, false);
+})();
+
+const isMob = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+const ok = v => Promise.resolve(v);
+const noop = () => {};
+function soft(o) { return new Proxy(o, { get(t, k) { if (k in t || typeof k === 'symbol' || k === 'then') return t[k]; return () => ok(); } }); }
+function uid() { let u = lsGet(UID_KEY); if (!u) { u = 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); lsSet(UID_KEY, u); } return u; }
+
+var player = soft({
+    isAuthorized: () => false, getName: () => '', getUniqueID: uid, getPhoto: () => '', getPayingStatus: () => 'unknown', getMode: () => 'lite', signature: '',
+    getData: () => { const d = lsGet(SAVE_KEY); return ok(d ? { saves: [d] } : {}); },
+    setData: o => { if (o && o.saves && typeof o.saves[0] === 'string') lsSet(SAVE_KEY, o.saves[0]); return ok(true); },
+    getStats: keys => { const s = statsGet(); if (!keys) return ok(s); const r = {}; keys.forEach(k => { if (k in s) r[k] = s[k]; }); return ok(r); },
+    setStats: o => { statsSet(Object.assign(statsGet(), o || {})); return ok(true); },
+    incrementStats: o => { const s = statsGet(); for (const k in o) s[k] = (s[k] || 0) + o[k]; statsSet(s); return ok(s); },
+    getIDsPerGame: () => ok([])
+});
+const lb = soft({
+    setScore: () => ok(), getPlayerEntry: () => Promise.reject({ code: 'LEADERBOARD_PLAYER_NOT_PRESENT' }),
+    getEntries: () => ok({ leaderboard: {}, ranges: [], userRank: 0, entries: [] }),
+    getDescription: n => ok({ appID: '0', default: false, name: n, title: { en: '' }, description: { invert_sort_order: false, type: 'numeric', score_format: { options: { decimal_offset: 0 } } } })
+});
+var payments = soft({ getCatalog: () => ok([]), getPurchases: () => { const a = []; a.signature = ''; return ok(a); }, purchase: () => Promise.reject(new Error('unavailable')), consumePurchase: () => ok() });
+var ysdk = soft({
+    environment: { app: { id: '0' }, browser: { lang: 'en' }, i18n: { lang: 'en', tld: 'com' }, payload: '' },
+    deviceInfo: { type: isMob ? 'mobile' : 'desktop', isMobile: () => isMob, isDesktop: () => !isMob, isTablet: () => false, isTV: () => false },
+    screen: { fullscreen: { status: 'off', request: () => ok(), exit: () => ok() } },
+    features: {
+        LoadingAPI: { ready: noop },
+        GameplayAPI: { start: noop, stop: noop },
+        GamesAPI: { getAllGames: () => ok({ games: [], developerURL: '' }), getGameByID: () => ok({ isAvailable: false }) },
+        PluginEngineDataReporterAPI: { report: noop }
+    },
+    adv: soft({
+        showFullscreenAdv: o => { const c = (o && o.callbacks) || {}; setTimeout(() => { c.onClose && c.onClose(false); }, 0); },
+        showRewardedVideo: o => { const c = (o && o.callbacks) || {}; setTimeout(() => { c.onOpen && c.onOpen(); c.onRewarded && c.onRewarded(); c.onClose && c.onClose(); }, 0); },
+        showBannerAdv: () => ok({ stickyAdvIsShowing: false }), hideBannerAdv: () => ok({ stickyAdvIsShowing: false }), getBannerAdvStatus: () => ok({ stickyAdvIsShowing: false })
+    }),
+    auth: { openAuthDialog: () => Promise.reject(new Error('unavailable')) },
+    shortcut: { canShowPrompt: () => ok({ canShow: false }), showPrompt: () => ok({ outcome: 'rejected' }) },
+    feedback: { canReview: () => ok({ value: false, reason: 'UNKNOWN' }), requestReview: () => ok({ feedbackSent: false }) },
+    clipboard: { writeText: t => { try { return navigator.clipboard.writeText(t); } catch (e) { return ok(); } } },
+    leaderboards: lb,
+    getLeaderboards: () => ok(lb),
+    getPayments: () => ok(payments),
+    payments: payments,
+    getPlayer: () => ok(player),
+    getFlags: () => ok({}),
+    isAvailableMethod: () => ok(false),
+    serverTime: () => Date.now(),
+    on: noop, off: noop, dispatchEvent: noop
+});
+window.YaGames = { init: () => ok(ysdk) };
+
+let ygGameInstance = null, initYSDK = false, initSDKMessageSent = false, initGame = false, isVisibility = true, isPausedGame = false, unityFocused = false, nowFullAdOpen = false;
+let pendingYG2Messages = [], pendingYG2Timer = null;
+var cloudSaves = NO_DATA, reviewData = 'false', paymentsData = NO_DATA, allGamesData = NO_DATA, environmentData = NO_DATA, playerData = NO_DATA;
+
+function HasTextInputFocus() { const a = document.activeElement; return a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable); }
+function FocusGame() { requestAnimationFrame(() => { if (isPausedGame || HasTextInputFocus()) return; canvas.focus({ preventScroll: true }); }); }
+function SyncUnityFocus() {
+    if (!ygGameInstance || unityFocused || document.hidden || !document.hasFocus() || HasTextInputFocus()) return;
+    window.dispatchEvent(new FocusEvent('focus'));
+}
+function SetVisibility(v) { if (initGame && isVisibility !== v) { isVisibility = v; YG2Instance('SetFocusWindowGame', v ? 'true' : 'false'); } }
+
+document.addEventListener('contextmenu', e => e.preventDefault());
+document.addEventListener('visibilitychange', () => { SetVisibility(!document.hidden); SyncUnityFocus(); });
+window.addEventListener('blur', () => { unityFocused = false; SetVisibility(false); });
+window.addEventListener('focus', () => { unityFocused = ygGameInstance !== null; SetVisibility(true); });
+canvas.addEventListener('blur', () => unityFocused = false);
+canvas.addEventListener('focus', SyncUnityFocus);
+window.addEventListener('pointerdown', () => { FocusGame(); SetVisibility(true); });
+window.addEventListener('pointerdown', SyncUnityFocus, true);
+
+function SendInitSDKComplete() {
+    if (!initYSDK || !ygGameInstance || initSDKMessageSent) return;
+    ygGameInstance.SendMessage('YG2Instance', 'InitSDKComplete');
+    initSDKMessageSent = true;
+}
+function SendYG2Message(method, arg) {
+    try { arg === undefined ? ygGameInstance.SendMessage('YG2Instance', method) : ygGameInstance.SendMessage('YG2Instance', method, arg); } catch (e) {}
+}
+function FlushYG2Messages() {
+    pendingYG2Timer = null;
+    const q = pendingYG2Messages; pendingYG2Messages = [];
+    if (!ygGameInstance) return;
+    for (let i = 0; i < q.length; i++) SendYG2Message(q[i].method, q[i].arg);
+}
+function YG2Instance(method, arg) {
+    if (!ygGameInstance) return;
+    if (!initGame || pendingYG2Messages.length > 0) {
+        pendingYG2Messages.push({ method: method, arg: arg });
+        if (pendingYG2Timer === null) pendingYG2Timer = setTimeout(FlushYG2Messages, 100);
+        return;
+    }
+    SendYG2Message(method, arg);
+}
+function GuardReply(method, payload) { if (ygGameInstance) { try { ygGameInstance.SendMessage('CloudSaveGuard', method, payload); } catch (e) {} } }
+function LogStyledMessage() {}
+function InitGame() { initGame = true; }
+
+function TSO_CriticalSaveCloud(jsonData, requestId) {
+    if (typeof jsonData === 'string') lsSet(SAVE_KEY, jsonData);
+    GuardReply('OnCriticalSaveResult', requestId + '|1');
+}
+function TSO_ReadCloudRaw(requestId) {
+    const d = lsGet(SAVE_KEY);
+    GuardReply('OnReadCloudResult', requestId + '|' + (d && d.length > 0 ? 'OK' + d : 'NODATA'));
+}
+function TSO_GenRead(requestId) {
+    const s = statsGet();
+    GuardReply('OnGenReadResult', requestId + '|' + (typeof s.tsoGen === 'number' ? 'OK' + s.tsoGen : 'NONE'));
+}
+function TSO_GenWrite(value) { const s = statsGet(); s.tsoGen = value; statsSet(s); }
+
+function SaveCloud(jsonData, flush, requestID) {
+    if (typeof jsonData === 'string') lsSet(SAVE_KEY, jsonData);
+    if (requestID !== undefined) YG2Instance('SetSaveCloudResult', requestID + '|1');
+}
+function LoadCloud() { const d = lsGet(SAVE_KEY); cloudSaves = d ? JSON.stringify([d]) : NO_DATA; YG2Instance('SetLoadSaves', cloudSaves); return ok(cloudSaves); }
+function RewardedAdvShow(id) { YG2Instance('OpenRewardedAdv'); setTimeout(() => { YG2Instance('RewardAdv', id); YG2Instance('CloseRewardedAdv'); FocusGame(); }, 50); }
+function InterAdvShow() {}
+function InitReview() { reviewData = 'false'; return ok('false'); }
+function Review() { FocusGame(); }
+function InitPayments() {
+    paymentsData = JSON.stringify({ id: [], title: [], description: [], imageURI: [], price: [], priceValue: [], priceCurrencyCode: [], currencyImageURL: [], consumed: [], language: 'en' });
+    YG2Instance('PaymentsEntries', paymentsData);
+    return ok(paymentsData);
+}
+function BuyPayments(id) { YG2Instance('OnPurchaseFailed', id); FocusGame(); }
+function ConsumePurchase() {}
+function ConsumePurchases() {}
+function GetPendingPurchases() { YG2Instance('PendingPurchasesReceived', JSON.stringify({ purchases: [] })); }
+function ConsumePurchaseByToken(token) { YG2Instance('PurchaseConsumeFailed', token); }
+function GetAllGames() { allGamesData = NO_DATA; return ok(NO_DATA); }
+function SetLeaderboard() {}
+function GetLeaderboard(name) { YG2Instance('LeaderboardEntries', JSON.stringify({ technoName: name, isDefault: false, isInvertSortOrder: false, decimalOffset: 0, type: 'numeric', entries: NO_DATA, ranks: [], photos: [], names: [], scores: [], uniqueIDs: [], extraDataArray: [] })); }
+function EntriesLB() { return { entries: NO_DATA, ranks: [], photos: [], names: [], scores: [], uniqueIDs: [], extraDataArray: [] }; }
+function NotAuthorized() { return JSON.stringify({ playerAuth: "rejected", playerName: "unauthorized", playerId: uid(), playerPhoto: NO_DATA, payingStatus: "unknown" }); }
+function InitPlayer() { playerData = NotAuthorized(); YG2Instance('SetAuth', playerData); return ok(playerData); }
+function OpenAuthDialog() {}
+function RequestingEnvironmentData() {
+    environmentData = JSON.stringify({ language: 'en', domain: 'com', deviceType: isMob ? 'mobile' : 'desktop', isMobile: isMob, isDesktop: !isMob, isTablet: false, isTV: false, appID: '0', browserLang: 'en', payload: '', platform: navigator.platform || '', browser: 'Chrome' });
+    YG2Instance('SetEnvirData', environmentData);
+    return ok(environmentData);
+}
+RequestingEnvironmentData(); InitPlayer(); LoadCloud(); InitReview(); InitPayments(); GetAllGames();
+initYSDK = true;
+
+let got = 0;
+function show(p) { const v = Math.min(100, Math.round(p * 100)); fill.style.width = v + '%'; txt.textContent = 'Loading ' + v + '%'; }
+function addBytes(n) { got += n; show(Math.min(got / EST_WASM, 1) * 0.4); }
+
+const MISSING = { missing: true };
+let cache = null;
+async function openCache() {
+    try {
+        if (!('caches' in window)) return;
+        const all = WASM_PARTS.join('|');
+        let h = 0; for (let i = 0; i < all.length; i++) h = (h * 31 + all.charCodeAt(i)) | 0;
+        const name = 'mm2-' + (h >>> 0).toString(36);
+        const keys = await caches.keys();
+        for (const k of keys) if (k.indexOf('mm2-') === 0 && k !== name) await caches.delete(k);
+        if (navigator.storage && navigator.storage.estimate) {
+            const est = await navigator.storage.estimate();
+            if (keys.indexOf(name) < 0 && est.quota && est.quota - est.usage < 80 * 1048576) return;
+        }
+        cache = await caches.open(name);
+    } catch (e) { cache = null; }
+}
+
+async function fetchPart(url) {
+    if (cache) {
+        try {
+            const hit = await cache.match(url);
+            if (hit) { const b = new Uint8Array(await hit.arrayBuffer()); addBytes(b.length); return b; }
+        } catch (e) {}
+    }
+    for (let a = 0; a < 4; a++) {
+        let seen = 0;
+        try {
+            const r = await fetch(a ? url + '?r=' + Date.now() : url, cache ? { cache: 'no-store' } : {});
+            if (r.status === 404) return MISSING;
+            if (!r.ok) throw new Error(r.status);
+            const rd = r.body.getReader(), ch = [];
+            for (;;) { const { done, value } = await rd.read(); if (done) break; ch.push(value); seen += value.length; addBytes(value.length); }
+            const out = new Uint8Array(seen); let o = 0;
+            for (const c of ch) { out.set(c, o); o += c.length; }
+            ch.length = 0;
+            if (cache) cache.put(url, new Response(out)).catch(() => { cache = null; });
+            return out;
+        } catch (e) { got -= seen; await new Promise(r => setTimeout(r, 1500 * (a + 1))); }
+    }
+    throw new Error('download failed');
+}
+
+let brotliMod = null;
+async function brotli() { if (!brotliMod) { brotliMod = await import(BROTLI_JS); await brotliMod.default(); } return brotliMod; }
+
+async function loadWasm() {
+    const ps = new Array(WASM_PARTS.length);
+    let next = 0;
+    const pump = used => { while (next < WASM_PARTS.length && next < used + AHEAD) { ps[next] = fetchPart(WASM_PARTS[next]); ps[next].catch(() => {}); next++; } };
+    pump(0);
+    const out = [];
+    let ds = null, b = null, raw = null, ended = false;
+    for (let k = 0; k < WASM_PARTS.length; k++) {
+        const part = await ps[k];
+        ps[k] = null;
+        pump(k + 1);
+        if (part === MISSING) { if (k === 0) throw new Error('missing first part'); ended = true; continue; }
+        if (ended) throw new Error('missing part ' + k);
+        if (raw === null) raw = part[0] === 0 && part[1] === 0x61 && part[2] === 0x73 && part[3] === 0x6d;
+        if (raw) { out.push(part); continue; }
+        if (!ds) { b = await brotli(); ds = new b.DecompressStream(); }
+        let off = 0, code, guard = 0;
+        do {
+            const r = ds.decompress(part.subarray(off), 1 << 21);
+            if (r.buf && r.buf.length) out.push(r.buf);
+            off += r.input_offset; code = r.code;
+            if (r.free) r.free();
+            if (++guard > 100000) throw new Error('decode stuck');
+        } while (code === b.BrotliStreamResultCode.NeedsMoreOutput || (code === b.BrotliStreamResultCode.NeedsMoreInput && off < part.length));
+    }
+    if (ds && ds.free) ds.free();
+    return URL.createObjectURL(new Blob(out, { type: 'application/wasm' }));
+}
+
+const s = document.createElement("script");
+s.src = LOADER_URL;
+s.onerror = () => showMsg('The game could not be loaded. Check your connection and reload.');
+s.onload = async () => {
+    let wasmUrl = null;
+    try {
+        await openCache();
+        wasmUrl = await loadWasm();
+        config.codeUrl = wasmUrl;
+        show(0.4);
+        const u = await createUnityInstance(canvas, config, p => show(0.4 + p * 0.6));
+        ygGameInstance = u;
+        SendInitSDKComplete();
+        show(1);
+        ld.remove();
+        unityFocused = false;
+        FocusGame();
+        SyncUnityFocus();
+        setTimeout(() => { if (wasmUrl) URL.revokeObjectURL(wasmUrl); wasmUrl = null; }, 3000);
+    } catch (e) {
+        if (wasmUrl) URL.revokeObjectURL(wasmUrl);
+        showMsg('The game could not be loaded. Close other tabs and reload.');
+    }
+};
+document.body.appendChild(s);
+</script>
+</body>
+</html>
